@@ -113,8 +113,11 @@ def get_mounted_device(mount_target):
     return None
 
 
+# Assisted by Claude Code using model(s) rits/zai-org/glm-5-3
 def round_up(value, multiple):
-    return value + (multiple - (value % multiple))
+    # round up to the next multiple - a value that is already an exact
+    # multiple must be returned unchanged, not bumped up by another multiple
+    return ((value + multiple - 1) // multiple) * multiple
 
 
 # what percentage is part of whole
