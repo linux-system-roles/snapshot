@@ -198,7 +198,48 @@ def umount(module, umount_target, all_targets, check_mode):
     return SnapshotStatus.SNAPSHOT_OK, ""
 
 
-def umount_lv(module, umount_target, vg_name, lv_name, all_targets, check_mode):
+# Assisted by Claude Code using model(s) rits/zai-org/glm-5-3
+def verify_mounted_device(
+    mountpoint, mounted_dev, vg_name, lv_names, dev_prefix=DEV_PREFIX
+):
+    """Verify that the device mounted at mountpoint is one of the
+    vg_name/lv_names devices.
+
+    mounted_dev is the device that is currently mounted at mountpoint, as
+    reported by /proc/mounts.  lv_names are the acceptable logical volume
+    names - typically the snapshot, plus the origin when the mountpoint may
+    hold it instead."""
+    for lv_name in lv_names:
+        expected_dev = path_join(dev_prefix, vg_name, lv_name)
+        try:
+            if os.path.samefile(expected_dev, mounted_dev):
+                return SnapshotStatus.SNAPSHOT_OK, ""
+        except OSError as exc:
+            # the expected device does not exist or cannot be resolved
+            logger.info(
+                "could not compare %s and %s: %s", expected_dev, mounted_dev, exc
+            )
+
+    return (
+        SnapshotStatus.ERROR_UMOUNT_DEVICE_MISMATCH,
+        "device mounted at "
+        + mountpoint
+        + " is "
+        + mounted_dev
+        + " which does not match "
+        + " or ".join(vg_name + "/" + lv_name for lv_name in lv_names),
+    )
+
+
+def umount_lv(
+    module,
+    umount_target,
+    vg_name,
+    lv_name,
+    all_targets,
+    check_mode,
+    alternate_lvs=None,
+):
     logger.info("umount_lv : %s", umount_target)
 
     changed = False
@@ -207,6 +248,21 @@ def umount_lv(module, umount_target, vg_name, lv_name, all_targets, check_mode):
         rc, message = verify_source_lvs_exist(module, vg_name, lv_name)
         if rc != SnapshotStatus.SNAPSHOT_OK:
             return rc, message, changed
+
+        # Check to make sure the device mounted at the target is one of the
+        # requested vg/lv devices - reject the umount if something else is
+        # mounted there (issue #56)
+        mounted_dev = get_mounted_device(umount_target)
+        if mounted_dev:
+            lv_names = [lv_name]
+            for alternate_lv in alternate_lvs or []:
+                if alternate_lv and alternate_lv not in lv_names:
+                    lv_names.append(alternate_lv)
+            rc, message = verify_mounted_device(
+                umount_target, mounted_dev, vg_name, lv_names
+            )
+            if rc != SnapshotStatus.SNAPSHOT_OK:
+                return rc, message, changed
 
     rc, message = umount(module, umount_target, all_targets, check_mode)
     changed = rc == SnapshotStatus.SNAPSHOT_OK
@@ -258,8 +314,19 @@ def umount_snapshot_set(
         if verify_only:
             rc, message = umount_verify(module, mountpoint, vg_name, lv_to_check)
         else:
+            # the mountpoint may hold either the snapshot or the origin of
+            # the source lv - accept either device (issue #56).  The origin
+            # is not tracked through the umount command line, so it is always
+            # passed as an acceptable alternate.
+            lv_to_umount = lv_to_check if lv_to_check else lv_name
             rc, message, cmd_changed = umount_lv(
-                module, mountpoint, vg_name, lv_to_check, all_targets, check_mode
+                module,
+                mountpoint,
+                vg_name,
+                lv_to_umount,
+                all_targets,
+                check_mode,
+                alternate_lvs=[lv_name],
             )
             if cmd_changed:
                 changed = True

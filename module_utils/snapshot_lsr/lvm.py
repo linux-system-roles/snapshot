@@ -56,11 +56,16 @@ def lvm_get_required_percent_from_policy(policy):
     return percent
 
 
+# Assisted by Claude Code using model(s) rits/zai-org/glm-5-3
 def get_snapshot_size_required(lv_size, required_percent, extent_size):
     required = round_up(math.ceil(percentof(required_percent, lv_size)), extent_size)
+    # the minimum snapshot size must be rounded up to a physical extent too,
+    # so that LVM does not round the -L value for us and possibly exit with
+    # an error for a size that matches the existing size (issue #21)
+    min_size = round_up(LVM_MIN_SNAPSHOT_SIZE, extent_size)
 
-    if required < LVM_MIN_SNAPSHOT_SIZE:
-        return LVM_MIN_SNAPSHOT_SIZE
+    if required < min_size:
+        return min_size
     else:
         return required
 
@@ -498,10 +503,33 @@ def extend_lv_snapshot(
         extend_command, environ_update=get_command_env()
     )
 
-    if rc != SnapshotStatus.SNAPSHOT_OK:
+    if rc:
+        # lvextend exits with 5 and reports "No size change" when the
+        # requested size rounds to the existing size.  Re-check the size in
+        # that case - if the request is already satisfied, the extend is a
+        # no-op, not a failure (issue #21)
+        if rc == LVM_NOTFOUND_RC and extend_size_satisfied(
+            module, vg_name, snapshot_name, required_size
+        ):
+            return SnapshotStatus.SNAPSHOT_OK, "", changed
         return SnapshotStatus.ERROR_EXTEND_FAILED, stderr, changed
 
     return SnapshotStatus.SNAPSHOT_OK, output, True  # changed
+
+
+def extend_size_satisfied(module, vg_name, snapshot_name, required_size):
+    """Return True if the snapshot is at least required_size bytes."""
+    rc, _message, current_space_dict = get_current_space_state(module)
+    if rc != SnapshotStatus.SNAPSHOT_OK:
+        return False
+
+    if vg_name not in current_space_dict:
+        return False
+
+    if snapshot_name not in current_space_dict[vg_name].lvs:
+        return False
+
+    return current_space_dict[vg_name].lvs[snapshot_name].lv_size >= required_size
 
 
 def extend_check_size(module, vg_name, lv_name, snapshot_name, percent_space_required):
