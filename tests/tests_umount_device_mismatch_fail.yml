@@ -1,0 +1,112 @@
+---
+# Assisted by Claude Code using model(s) rits/zai-org/glm-5-3
+- name: Verify umount rejects a mountpoint that has a different device
+  hosts: all
+  vars:
+    # only use vgs matching this pattern
+    snapshot_lvm_vg_include: "^test_"
+    test_disk_min_size: "1g"
+    test_disk_count: 10
+    test_storage_pools:
+      - name: test_vg1
+        disks: "{{ range(0, 3) | map('extract', unused_disks) | list }}"
+        volumes:
+          - name: lv1
+            size: "15%"
+            fs_type: xfs
+          - name: lv2
+            size: "15%"
+            fs_type: xfs
+  tasks:
+    - name: Run tests
+      block:
+        - name: Setup
+          include_tasks: tasks/setup.yml
+
+        - name: Create snapshot for LVs
+          include_tasks: tasks/run_role_with_clear_facts.yml
+          vars:
+            snapshot_lvm_percent_space_required: 15
+            snapshot_lvm_all_vgs: true
+            snapshot_lvm_snapset_name: snapset1
+            snapshot_lvm_action: snapshot
+
+        - name: Mount the snapshot for lv1
+          include_tasks: tasks/run_role_with_clear_facts.yml
+          vars:
+            snapshot_lvm_snapset_name: snapset1
+            snapshot_lvm_action: mount
+            snapshot_lvm_vg: test_vg1
+            snapshot_lvm_lv: lv1
+            snapshot_lvm_mountpoint: "{{ test_mnt_parent ~ '/lv1_mp' }}"
+            snapshot_lvm_mountpoint_create: true
+
+        - name: Mount the snapshot for lv2
+          include_tasks: tasks/run_role_with_clear_facts.yml
+          vars:
+            snapshot_lvm_snapset_name: snapset1
+            snapshot_lvm_action: mount
+            snapshot_lvm_vg: test_vg1
+            snapshot_lvm_lv: lv2
+            snapshot_lvm_mountpoint: "{{ test_mnt_parent ~ '/lv2_mp' }}"
+            snapshot_lvm_mountpoint_create: true
+
+        # the mountpoint has lv2 mounted, but the umount request names lv1 -
+        # the role must reject it instead of unmounting the wrong device
+        - name: Test failure of umount when a different device is mounted
+          include_tasks: verify-role-failed.yml
+          vars:
+            __snapshot_failed_regex: does not match
+            __snapshot_failed_msg: >-
+              Role did not fail with mounted device mismatch error
+            __snapshot_failed_params:
+              snapshot_lvm_snapset_name: snapset1
+              snapshot_lvm_action: umount
+              snapshot_lvm_vg: test_vg1
+              snapshot_lvm_lv: lv1
+              snapshot_lvm_mountpoint: "{{ test_mnt_parent ~ '/lv2_mp' }}"
+            __snapshot_failed_changed: false
+
+        # the rejected umount must not have unmounted lv2
+        - name: Verify the snapshot for lv2 is still mounted
+          include_tasks: tasks/run_role_with_clear_facts.yml
+          vars:
+            snapshot_lvm_snapset_name: snapset1
+            snapshot_lvm_action: mount
+            snapshot_lvm_vg: test_vg1
+            snapshot_lvm_lv: lv2
+            snapshot_lvm_mountpoint: "{{ test_mnt_parent ~ '/lv2_mp' }}"
+            snapshot_lvm_verify_only: true
+
+        - name: Umount the snapshot for lv1
+          include_tasks: tasks/run_role_with_clear_facts.yml
+          vars:
+            snapshot_lvm_snapset_name: snapset1
+            snapshot_lvm_action: umount
+            snapshot_lvm_vg: test_vg1
+            snapshot_lvm_lv: lv1
+            snapshot_lvm_mountpoint: "{{ test_mnt_parent ~ '/lv1_mp' }}"
+
+        - name: Assert changes for umount
+          assert:
+            that: snapshot_cmd["changed"]
+
+        - name: Umount the snapshot for lv2
+          include_tasks: tasks/run_role_with_clear_facts.yml
+          vars:
+            snapshot_lvm_snapset_name: snapset1
+            snapshot_lvm_action: umount
+            snapshot_lvm_vg: test_vg1
+            snapshot_lvm_lv: lv2
+            snapshot_lvm_mountpoint: "{{ test_mnt_parent ~ '/lv2_mp' }}"
+
+        - name: Remove the snapshot LVs
+          include_tasks: tasks/run_role_with_clear_facts.yml
+          vars:
+            snapshot_lvm_snapset_name: snapset1
+            snapshot_lvm_action: remove
+
+      always:
+        - name: Cleanup
+          include_tasks: tasks/cleanup.yml
+          tags: tests::cleanup
